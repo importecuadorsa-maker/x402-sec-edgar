@@ -1,0 +1,17 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.importecuadorsa-maker/x402-sec-edgar",
+  "title": "x402 SEC EDGAR",
+  "description": "Paid Remote MCP & x402 v2 Base Mainnet USDC extractor for SEC EDGAR 10-K/10-Q/8-K filings, XBRL US-GAAP financials, and Form 4 insider buy/sell flows.",
+  "repository": {
+    "url": "https://github.com/importecuadorsa-maker/x402-sec-edgar",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://x402-sec-edgar.xiaolin-tools.workers.dev/mcp"
+    }
+  ]
+}

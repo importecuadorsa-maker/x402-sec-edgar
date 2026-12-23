@@ -1,0 +1,7 @@
+name = "x402-sec-edgar"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+X402_FACILITATOR_URL = "https://facilitator.payai.network"
+SEC_USER_AGENT = "XiaoLinAgentTools/0.1.0 (xiaolin-newlife@agentmail.to)"

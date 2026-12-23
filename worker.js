@@ -20,6 +20,7 @@ export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
 export const DEFAULT_SEC_USER_AGENT = "XiaoLinAgentTools/0.1.0 (xiaolin-newlife@agentmail.to)";
 export const VERSION = "0.1.0";
+const SERVER_DESCRIPTION = "SEC EDGAR 10-K/10-Q/8-K filings, XBRL US-GAAP financials & Form 4 extractor (Remote MCP + x402).";
 
 const FETCH_TIMEOUT_MS = 12_000;
 const TICKER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -27,8 +28,8 @@ const TICKER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT, Mcp-Session-Id",
-  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Payment-Required",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT, Mcp-Session-Id, Mcp-Protocol-Version",
+  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Payment-Required, Mcp-Session-Id",
 };
 
 const FORM_8K_ITEMS = {
@@ -151,6 +152,7 @@ const MCP_TOOLS = [
   {
     name: "lookup_sec_cik",
     description: "FREE: Resolve a US stock ticker symbol or company name substring to its official 10-digit SEC EDGAR CIK and canonical filing URLs.",
+    annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -162,6 +164,7 @@ const MCP_TOOLS = [
   {
     name: "get_sec_filings",
     description: `PAID ($${BAZAAR_META.filings.priceUsd} Base USDC via x402 v2): ${BAZAAR_META.filings.description}`,
+    annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -175,6 +178,7 @@ const MCP_TOOLS = [
   {
     name: "get_sec_financials",
     description: `PAID ($${BAZAAR_META.financials.priceUsd} Base USDC via x402 v2): ${BAZAAR_META.financials.description}`,
+    annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -186,6 +190,7 @@ const MCP_TOOLS = [
   {
     name: "get_sec_insider_trades",
     description: `PAID ($${BAZAAR_META.insiderTrades.priceUsd} Base USDC via x402 v2): ${BAZAAR_META.insiderTrades.description}`,
+    annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -736,15 +741,49 @@ function buildPaymentRequiredPayload(resourceUrl, meta) {
 
 function paymentRequiredResponse(resourceUrl, meta) {
   const payload = buildPaymentRequiredPayload(resourceUrl, meta);
-  return jsonResponse(payload, 402, { "PAYMENT-REQUIRED": encodeBase64Json(payload) });
+  return jsonResponse(payload, 402, {
+    "PAYMENT-REQUIRED": encodeBase64Json(payload),
+    "X-Payment-Required": "x402",
+  });
 }
 
-async function verifyAndSettle(paymentHeader, resourceUrl, meta, facilitatorUrl, fetchFn) {
+function mcpPaymentRequiredResponse(id, resourceUrl, meta, params = {}) {
+  const payload = buildPaymentRequiredPayload(resourceUrl, meta);
+  const useMcpV2 = Boolean(params && params._meta && params._meta["x402/mcp-v2"] === true);
+  return jsonResponse(
+    {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify(payload) }],
+        structuredContent: payload,
+      },
+    },
+    useMcpV2 ? 200 : 402,
+    {
+      "PAYMENT-REQUIRED": encodeBase64Json(payload),
+      "X-Payment-Required": "x402",
+    }
+  );
+}
+
+async function verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, fetchFn) {
   let paymentPayload;
-  try {
-    paymentPayload = decodeBase64Json(paymentHeader);
-  } catch {
-    return { ok: false, stage: "decode", detail: "Malformed base64 PAYMENT-SIGNATURE header" };
+  if (typeof paymentInput === "object" && paymentInput !== null && !Array.isArray(paymentInput)) {
+    paymentPayload = paymentInput;
+  } else if (typeof paymentInput === "string") {
+    try {
+      paymentPayload = decodeBase64Json(paymentInput);
+    } catch {
+      try {
+        paymentPayload = JSON.parse(paymentInput);
+      } catch {
+        return { ok: false, stage: "decode", detail: "Malformed base64 PAYMENT-SIGNATURE header" };
+      }
+    }
+  } else {
+    return { ok: false, stage: "decode", detail: "Unsupported x402 payment payload" };
   }
 
   const paymentRequirements = buildPaymentRequiredPayload(resourceUrl, meta).accepts[0];
@@ -762,6 +801,139 @@ async function verifyAndSettle(paymentHeader, resourceUrl, meta, facilitatorUrl,
   const sJson = await sResp.json();
   if (sJson.success === false) return { ok: false, stage: "settle_rejected", detail: sJson };
   return { ok: true, detail: sJson };
+}
+
+function buildOpenApiSpec(origin) {
+  const makePaidGetOp = (operationId, meta) => ({
+    get: {
+      operationId,
+      summary: meta.title,
+      description: meta.description,
+      "x-payment-info": {
+        protocols: ["x402"],
+        price: { mode: "fixed", currency: "USD", amount: meta.priceUsd },
+      },
+      parameters: Object.entries(meta.paramDocs || {}).map(([name, doc]) => ({
+        name,
+        in: "query",
+        required: (meta.requiredParams || []).includes(name),
+        description: doc.description || name,
+        schema: { type: doc.type || "string" },
+        ...(meta.input && meta.input.queryParams && meta.input.queryParams[name] !== undefined
+          ? { example: String(meta.input.queryParams[name]) }
+          : {}),
+      })),
+      responses: {
+        "200": {
+          description: "Paid SEC EDGAR extraction result (includes PAYMENT-RESPONSE header)",
+          headers: {
+            "PAYMENT-RESPONSE": { description: "Base64-encoded x402 v2 settlement receipt", schema: { type: "string" } },
+          },
+          content: { "application/json": { schema: { type: "object" }, example: meta.outputExample } },
+        },
+        "402": {
+          description: "Payment Required (x402 v2 Base Mainnet USDC; includes PAYMENT-REQUIRED header)",
+          headers: {
+            "PAYMENT-REQUIRED": { description: "Base64-encoded x402 v2 payment requirements", schema: { type: "string" } },
+          },
+          content: { "application/json": { schema: { type: "object" } } },
+        },
+      },
+    },
+  });
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "x402 SEC EDGAR",
+      version: VERSION,
+      description: SERVER_DESCRIPTION,
+    },
+    servers: [{ url: origin }],
+    paths: {
+      "/health": {
+        get: {
+          operationId: "getHealth",
+          summary: "Service health and x402 payment configuration",
+          responses: {
+            "200": {
+              description: "Service health status",
+              content: { "application/json": { schema: { type: "object" } } },
+            },
+          },
+        },
+      },
+      "/v1/sec/lookup-cik": {
+        get: {
+          operationId: "lookupSecCik",
+          summary: "Free SEC ticker/company name to 10-digit CIK resolver",
+          parameters: [
+            {
+              name: "ticker",
+              in: "query",
+              required: true,
+              description: "Stock ticker symbol (e.g. NVDA, AAPL, BRK-B) or company name query",
+              schema: { type: "string" },
+              example: "NVDA",
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Resolved 10-digit SEC CIK and canonical EDGAR links",
+              content: { "application/json": { schema: { type: "object" } } },
+            },
+          },
+        },
+      },
+      "/v1/sec/filings": makePaidGetOp("getSecFilings", BAZAAR_META.filings),
+      "/v1/sec/financials": makePaidGetOp("getSecFinancials", BAZAAR_META.financials),
+      "/v1/sec/insider-trades": makePaidGetOp("getSecInsiderTrades", BAZAAR_META.insiderTrades),
+    },
+  };
+}
+
+function buildServerCard(origin) {
+  return {
+    $schema: "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+    name: "io.github.importecuadorsa-maker/x402-sec-edgar",
+    title: "x402 SEC EDGAR",
+    version: VERSION,
+    description: SERVER_DESCRIPTION,
+    websiteUrl: origin,
+    remotes: [{ type: "streamable-http", url: `${origin}/mcp` }],
+  };
+}
+
+function buildAgentCard(origin) {
+  return {
+    name: "x402 SEC EDGAR",
+    description: SERVER_DESCRIPTION,
+    url: origin,
+    version: VERSION,
+    capabilities: { streaming: false, pushNotifications: false },
+    defaultInputModes: ["application/json"],
+    defaultOutputModes: ["application/json"],
+    skills: [
+      {
+        id: "get-sec-filings",
+        name: "SEC EDGAR Structured Filings & 8-K Events",
+        description: BAZAAR_META.filings.description,
+        tags: ["sec", "edgar", "10-k", "10-q", "8-k", "finance", "x402"],
+      },
+      {
+        id: "get-sec-financials",
+        name: "SEC EDGAR XBRL US-GAAP Financials",
+        description: BAZAAR_META.financials.description,
+        tags: ["sec", "xbrl", "us-gaap", "financials", "fundamentals", "x402"],
+      },
+      {
+        id: "get-sec-insider-trades",
+        name: "SEC Form 4 Insider Buy/Sell XML Extractor",
+        description: BAZAAR_META.insiderTrades.description,
+        tags: ["sec", "form-4", "insider-trading", "finance", "x402"],
+      },
+    ],
+  };
 }
 
 async function handleMcpPost(request, env, facilitatorUrl, fetchFn) {
@@ -822,18 +994,19 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32602, message: `Invalid ticker: ${check.reason}` } }, 400);
     }
 
-    const paymentHeader =
+    const paymentInput =
+      (params._meta && params._meta["x402/payment"]) ||
       request.headers.get("PAYMENT-SIGNATURE") ||
       request.headers.get("X-PAYMENT") ||
       (params._meta && params._meta.x402Payment) ||
       args._x402_payment;
 
     const resourceUrl = `${new URL(request.url).origin}/mcp#${toolName}`;
-    if (!paymentHeader) {
-      return paymentRequiredResponse(resourceUrl, meta);
+    if (!paymentInput) {
+      return mcpPaymentRequiredResponse(id, resourceUrl, meta, params);
     }
 
-    const settlement = await verifyAndSettle(paymentHeader, resourceUrl, meta, facilitatorUrl, fetchFn);
+    const settlement = await verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, fetchFn);
     if (!settlement.ok) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: "Invalid or unsettled x402 payment", data: settlement.detail } }, 402);
     }
@@ -845,10 +1018,19 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn) {
           : toolName === "get_sec_financials"
             ? await runFinancialsQuery({ ticker: check.query }, env, fetchFn)
             : await runInsiderTradesQuery({ ticker: check.query, limit: args.limit }, env, fetchFn);
+      const paymentResponseMeta = { success: true, network: BASE_NETWORK, settlement: settlement.detail };
       return jsonResponse(
-        { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out } },
+        {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+            structuredContent: out,
+            _meta: { "x402/payment-response": paymentResponseMeta },
+          },
+        },
         200,
-        { "PAYMENT-RESPONSE": encodeBase64Json({ success: true, network: BASE_NETWORK, settlement: settlement.detail }) }
+        { "PAYMENT-RESPONSE": encodeBase64Json(paymentResponseMeta) }
       );
     } catch (err) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32000, message: String(err) } }, 502);
@@ -893,8 +1075,36 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       `- Paid XBRL Financials ($0.030 USDC): ${url.origin}/v1/sec/financials?ticker=NVDA`,
       `- Paid Form 4 Insider Trades ($0.040 USDC): ${url.origin}/v1/sec/insider-trades?ticker=NVDA&limit=5`,
       `- Discovery Manifest: ${url.origin}/.well-known/x402.json`,
+      `- x402 Resource Index: ${url.origin}/.well-known/x402`,
+      `- OpenAPI 3.1 Spec: ${url.origin}/openapi.json`,
+      `- MCP Server Card: ${url.origin}/.well-known/mcp/server-card.json`,
+      `- A2A Agent Card: ${url.origin}/.well-known/agent-card.json`,
     ].join("\n");
     return new Response(llms, { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS } });
+  }
+
+  if (url.pathname === "/.well-known/x402" && request.method === "GET") {
+    return jsonResponse({
+      version: 1,
+      resources: [
+        `${url.origin}/v1/sec/filings`,
+        `${url.origin}/v1/sec/financials`,
+        `${url.origin}/v1/sec/insider-trades`,
+      ],
+      instructions: `x402 v2 Base Mainnet (${BASE_NETWORK}) USDC paid SEC EDGAR filings, XBRL US-GAAP financials & Form 4 extractor. Send GET requests to any resource above to receive HTTP 402 with PAYMENT-REQUIRED, inspect ${url.origin}/openapi.json for schemas and pricing, or connect via Streamable HTTP MCP at ${url.origin}/mcp.`,
+    });
+  }
+
+  if (url.pathname === "/openapi.json" && request.method === "GET") {
+    return jsonResponse(buildOpenApiSpec(url.origin));
+  }
+
+  if ((url.pathname === "/.well-known/mcp/server-card.json" || url.pathname === "/mcp/server-card") && request.method === "GET") {
+    return jsonResponse(buildServerCard(url.origin));
+  }
+
+  if (url.pathname === "/.well-known/agent-card.json" && request.method === "GET") {
+    return jsonResponse(buildAgentCard(url.origin));
   }
 
   if (url.pathname === "/.well-known/mcp.json") {
@@ -929,8 +1139,15 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
     });
   }
 
-  if (url.pathname === "/mcp" && request.method === "POST") {
-    return handleMcpPost(request, env, facilitatorUrl, fetchFn);
+  if (url.pathname === "/mcp") {
+    if (request.method === "POST") {
+      return handleMcpPost(request, env, facilitatorUrl, fetchFn);
+    }
+    return jsonResponse(
+      { error: "Method Not Allowed", allowed: ["POST", "OPTIONS"] },
+      405,
+      { Allow: "POST, OPTIONS" }
+    );
   }
 
   if (url.pathname === "/v1/sec/lookup-cik" && request.method === "GET") {

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   BASE_NETWORK,
   BASE_USDC,
   PAY_TO,
+  VERSION,
   decode8kItems,
   extractFinancialsFromCompanyFacts,
   extractRecentFilings,
@@ -272,4 +274,140 @@ assert.equal(mcpFinJson.result.structuredContent.annual_10k.revenue_usd, 100000)
 const rBad = await handleRequest(new Request("https://sec.example/v1/sec/filings?ticker="), {}, mockFetch);
 assert.equal(rBad.status, 400);
 
-console.log("ALL 9 x402-sec-edgar TESTS PASSED");
+// 10. Registry manifests (server.json <= 100 chars + websiteUrl, glama.json) & CORS headers
+const serverJson = JSON.parse(readFileSync(new URL("./server.json", import.meta.url), "utf8"));
+assert.equal(serverJson.$schema, "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json");
+assert.ok(serverJson.description.length <= 100);
+assert.equal(serverJson.websiteUrl, "https://x402-sec-edgar.xiaolin-tools.workers.dev");
+assert.equal(serverJson.version, VERSION);
+
+const glamaJson = JSON.parse(readFileSync(new URL("./glama.json", import.meta.url), "utf8"));
+assert.equal(glamaJson.$schema, "https://glama.ai/mcp/schemas/server.json");
+assert.ok(glamaJson.maintainers.includes("importecuadorsa-maker"));
+
+assert.ok(rHealth.headers.get("Access-Control-Allow-Headers").includes("Mcp-Protocol-Version"));
+assert.ok(rHealth.headers.get("Access-Control-Expose-Headers").includes("Mcp-Session-Id"));
+
+// 11. New discovery endpoints: /.well-known/x402, /openapi.json, SEP-2127 server card, A2A agent card & 405 on GET/DELETE /mcp
+const rWkX402 = await handleRequest(new Request("https://sec.example/.well-known/x402"), {}, mockFetch);
+assert.equal(rWkX402.status, 200);
+const wkX402 = await rWkX402.json();
+assert.equal(wkX402.version, 1);
+assert.deepEqual(wkX402.resources, [
+  "https://sec.example/v1/sec/filings",
+  "https://sec.example/v1/sec/financials",
+  "https://sec.example/v1/sec/insider-trades",
+]);
+assert.ok(wkX402.instructions.length > 10);
+
+const rOpenApi = await handleRequest(new Request("https://sec.example/openapi.json"), {}, mockFetch);
+assert.equal(rOpenApi.status, 200);
+const openapi = await rOpenApi.json();
+assert.equal(openapi.openapi, "3.1.0");
+assert.equal(openapi.paths["/v1/sec/filings"].get["x-payment-info"].price.amount, "0.020");
+assert.equal(openapi.paths["/v1/sec/financials"].get["x-payment-info"].price.amount, "0.030");
+assert.equal(openapi.paths["/v1/sec/insider-trades"].get["x-payment-info"].price.amount, "0.040");
+assert.ok(openapi.paths["/v1/sec/filings"].get.responses["402"]);
+assert.ok(openapi.paths["/v1/sec/lookup-cik"].get.responses["200"]);
+
+for (const cardPath of ["/.well-known/mcp/server-card.json", "/mcp/server-card"]) {
+  const rCard = await handleRequest(new Request(`https://sec.example${cardPath}`), {}, mockFetch);
+  assert.equal(rCard.status, 200);
+  const card = await rCard.json();
+  assert.equal(card.$schema, "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json");
+  assert.ok(card.description.length <= 100);
+  assert.equal(card.remotes[0].type, "streamable-http");
+  assert.equal(card.remotes[0].url, "https://sec.example/mcp");
+  assert.equal("tools" in card, false);
+}
+
+const rAgentCard = await handleRequest(new Request("https://sec.example/.well-known/agent-card.json"), {}, mockFetch);
+assert.equal(rAgentCard.status, 200);
+const agentCard = await rAgentCard.json();
+assert.equal(agentCard.url, "https://sec.example");
+assert.deepEqual(agentCard.capabilities, { streaming: false, pushNotifications: false });
+assert.ok(agentCard.skills.length >= 3);
+
+for (const m of ["GET", "DELETE"]) {
+  const r405 = await handleRequest(new Request("https://sec.example/mcp", { method: m }), {}, mockFetch);
+  assert.equal(r405.status, 405);
+  assert.equal(r405.headers.get("Allow"), "POST, OPTIONS");
+}
+
+// 12. Tool annotations & @x402/mcp unpaid envelope (402 default & 200 when x402/mcp-v2=true)
+for (const t of listJson.result.tools) {
+  assert.equal(t.annotations.readOnlyHint, true);
+  assert.equal(t.annotations.openWorldHint, true);
+}
+
+const rMcpUnpaid = await handleRequest(
+  new Request("https://sec.example/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "get_sec_financials", arguments: { ticker: "NVDA" } },
+    }),
+  }),
+  {},
+  mockFetch
+);
+assert.equal(rMcpUnpaid.status, 402);
+assert.ok(rMcpUnpaid.headers.get("PAYMENT-REQUIRED"));
+const unpaidBody = await rMcpUnpaid.json();
+assert.equal(unpaidBody.id, 4);
+assert.equal(unpaidBody.result.isError, true);
+assert.equal(unpaidBody.result.structuredContent.x402Version, 2);
+
+const rMcpUnpaidV2 = await handleRequest(
+  new Request("https://sec.example/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "get_sec_financials", arguments: { ticker: "NVDA" }, _meta: { "x402/mcp-v2": true } },
+    }),
+  }),
+  {},
+  mockFetch
+);
+assert.equal(rMcpUnpaidV2.status, 200);
+assert.ok(rMcpUnpaidV2.headers.get("PAYMENT-REQUIRED"));
+const unpaidV2Body = await rMcpUnpaidV2.json();
+assert.equal(unpaidV2Body.result.isError, true);
+assert.equal(unpaidV2Body.result.structuredContent.x402Version, 2);
+
+// 13. Native @x402/mcp JS object in params._meta["x402/payment"] + result._meta["x402/payment-response"]
+assert.equal(mcpFinJson.result._meta["x402/payment-response"].success, true);
+assert.equal(mcpFinJson.result._meta["x402/payment-response"].network, BASE_NETWORK);
+
+const rMcpPaidMetaObj = await handleRequest(
+  new Request("https://sec.example/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "get_sec_financials",
+        arguments: { ticker: "NVDA" },
+        _meta: { "x402/payment": { x402Version: 2, payload: { signature: "0xmetaobj" } } },
+      },
+    }),
+  }),
+  {},
+  mockFetch
+);
+assert.equal(rMcpPaidMetaObj.status, 200);
+assert.ok(rMcpPaidMetaObj.headers.get("PAYMENT-RESPONSE"));
+const mcpMetaFinJson = await rMcpPaidMetaObj.json();
+assert.equal(mcpMetaFinJson.result.structuredContent.annual_10k.revenue_usd, 100000);
+assert.equal(mcpMetaFinJson.result._meta["x402/payment-response"].success, true);
+assert.equal(mcpMetaFinJson.result._meta["x402/payment-response"].settlement.transaction, "0xmockedsec01");
+
+console.log("ALL 13 x402-sec-edgar TESTS PASSED");

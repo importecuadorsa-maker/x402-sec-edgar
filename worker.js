@@ -1204,15 +1204,23 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
 
   const route = paidRoutes[url.pathname];
   if (route && request.method === "GET") {
+    const canonicalResourceUrl = `${url.origin}${url.pathname}`;
+    const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
+    const hasTickerParam = url.searchParams.has("ticker");
+
+    if (!paymentHeader) {
+      if (hasTickerParam) {
+        const check = validateTickerQuery(url.searchParams.get("ticker"));
+        if (!check.ok) {
+          return jsonResponse({ error: `Invalid ticker or CIK: ${check.reason}` }, 400);
+        }
+      }
+      return paymentRequiredResponse(canonicalResourceUrl, route.meta);
+    }
+
     const check = validateTickerQuery(url.searchParams.get("ticker"));
     if (!check.ok) {
       return jsonResponse({ error: `Invalid ticker or CIK: ${check.reason}` }, 400);
-    }
-
-    const canonicalResourceUrl = `${url.origin}${url.pathname}`;
-    const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
-    if (!paymentHeader) {
-      return paymentRequiredResponse(canonicalResourceUrl, route.meta);
     }
 
     const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, route.meta, facilitatorUrl, fetchFn);

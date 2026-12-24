@@ -410,4 +410,38 @@ assert.equal(mcpMetaFinJson.result.structuredContent.annual_10k.revenue_usd, 100
 assert.equal(mcpMetaFinJson.result._meta["x402/payment-response"].success, true);
 assert.equal(mcpMetaFinJson.result._meta["x402/payment-response"].settlement.transaction, "0xmockedsec01");
 
-console.log("ALL 13 x402-sec-edgar TESTS PASSED");
+// 14. Cross-concept XBRL tag switch regression (e.g. NVDA switching between RevenueFromContract... & Revenues)
+const SWITCHED_TAG_FACTS = {
+  cik: 1045810,
+  entityName: "NVIDIA CORP",
+  facts: {
+    "us-gaap": {
+      RevenueFromContractWithCustomerExcludingAssessedTax: {
+        units: {
+          USD: [{ form: "10-K", fy: 2023, fp: "FY", start: "2022-01-31", end: "2023-01-29", filed: "2023-02-24", val: 26914000000 }],
+        },
+      },
+      Revenues: {
+        units: {
+          USD: [{ form: "10-K", fy: 2026, fp: "FY", start: "2025-01-27", end: "2026-01-25", filed: "2026-02-25", val: 215938000000 }],
+        },
+      },
+      OperatingIncomeLoss: {
+        units: {
+          USD: [{ form: "10-K", fy: 2026, fp: "FY", start: "2025-01-27", end: "2026-01-25", filed: "2026-02-25", val: 130387000000 }],
+        },
+      },
+      NetIncomeLoss: {
+        units: {
+          USD: [{ form: "10-K", fy: 2026, fp: "FY", start: "2025-01-27", end: "2026-01-25", filed: "2026-02-25", val: 120067000000 }],
+        },
+      },
+    },
+  },
+};
+const switchedOut = extractFinancialsFromCompanyFacts(SWITCHED_TAG_FACTS);
+assert.equal(switchedOut.annual_10k.revenue_usd, 215938000000);
+assert.equal(switchedOut.annual_10k.operating_margin_pct, 60.38);
+assert.equal(switchedOut.annual_10k.net_margin_pct, 55.6);
+
+console.log("ALL 14 x402-sec-edgar TESTS PASSED");

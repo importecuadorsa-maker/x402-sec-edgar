@@ -4,4 +4,4 @@ compatibility_date = "2026-12-01"
 
 [vars]
 X402_FACILITATOR_URL = "https://facilitator.payai.network"
-SEC_USER_AGENT = "XiaoLinAgentTools/0.1.0 (xiaolin-newlife@agentmail.to)"
+SEC_USER_AGENT = "XiaoLinAgentTools/0.1.1 (xiaolin-newlife@agentmail.to)"

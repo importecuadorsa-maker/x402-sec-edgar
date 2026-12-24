@@ -18,8 +18,8 @@ export const PAY_TO = "0x2433dAA9832b62AA506C3691EE40141b549a2f96";
 export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
-export const DEFAULT_SEC_USER_AGENT = "XiaoLinAgentTools/0.1.0 (xiaolin-newlife@agentmail.to)";
-export const VERSION = "0.1.0";
+export const DEFAULT_SEC_USER_AGENT = "XiaoLinAgentTools/0.1.1 (xiaolin-newlife@agentmail.to)";
+export const VERSION = "0.1.1";
 const SERVER_DESCRIPTION = "SEC EDGAR 10-K/10-Q/8-K filings, XBRL US-GAAP financials & Form 4 extractor (Remote MCP + x402).";
 
 const FETCH_TIMEOUT_MS = 12_000;
@@ -374,7 +374,9 @@ export function extractRecentFilings(submissionsJson, { forms = "10-K,10-Q,8-K",
 }
 
 function pickLatestFact(usGaap, metric, targetForm) {
-  for (const concept of metric.concepts) {
+  let winner = null;
+  for (let priority = 0; priority < metric.concepts.length; priority++) {
+    const concept = metric.concepts[priority];
     const unitBlock = usGaap?.[concept]?.units?.[metric.unit];
     if (!Array.isArray(unitBlock) || unitBlock.length === 0) continue;
 
@@ -397,7 +399,7 @@ function pickLatestFact(usGaap, metric, targetForm) {
       return String(b.filed || "").localeCompare(String(a.filed || ""));
     });
     const best = candidates[0];
-    return {
+    const item = {
       value: best.val,
       end: best.end || null,
       start: best.start || null,
@@ -405,9 +407,23 @@ function pickLatestFact(usGaap, metric, targetForm) {
       fy: best.fy ?? null,
       fp: best.fp || null,
       concept,
+      priority,
     };
+    if (!winner) {
+      winner = item;
+    } else {
+      const endCmp = String(item.end || "").localeCompare(String(winner.end || ""));
+      if (
+        endCmp > 0 ||
+        (endCmp === 0 && String(item.filed || "").localeCompare(String(winner.filed || "")) > 0)
+      ) {
+        winner = item;
+      }
+    }
   }
-  return null;
+  if (!winner) return null;
+  const { priority: _p, ...clean } = winner;
+  return clean;
 }
 
 function isDurationApproxDays(startStr, endStr, minDays, maxDays) {
@@ -421,10 +437,12 @@ function isDurationApproxDays(startStr, endStr, minDays, maxDays) {
 
 function summarizePeriodFacts(usGaap, formType) {
   const raw = {};
+  const ends = {};
   let latestEnd = null;
   for (const m of GAAP_METRICS) {
     const hit = pickLatestFact(usGaap, m, formType);
     raw[m.key] = hit ? hit.value : null;
+    ends[m.key] = hit ? hit.end : null;
     if (hit?.end && (!latestEnd || hit.end > latestEnd)) {
       latestEnd = hit.end;
     }
@@ -434,12 +452,14 @@ function summarizePeriodFacts(usGaap, formType) {
   const netInc = raw.net_income_usd;
   const cash = raw.cash_and_equivalents_usd;
   const debt = raw.long_term_debt_usd;
+  const opPeriodOk = !ends.revenue_usd || !ends.operating_income_usd || ends.revenue_usd === ends.operating_income_usd;
+  const netPeriodOk = !ends.revenue_usd || !ends.net_income_usd || ends.revenue_usd === ends.net_income_usd;
   return {
     form: formType,
     latest_period_end: latestEnd,
     ...raw,
-    operating_margin_pct: rev && opInc !== null ? Number(((opInc / rev) * 100).toFixed(2)) : null,
-    net_margin_pct: rev && netInc !== null ? Number(((netInc / rev) * 100).toFixed(2)) : null,
+    operating_margin_pct: rev && opInc !== null && opPeriodOk ? Number(((opInc / rev) * 100).toFixed(2)) : null,
+    net_margin_pct: rev && netInc !== null && netPeriodOk ? Number(((netInc / rev) * 100).toFixed(2)) : null,
     net_cash_minus_debt_usd: cash !== null && debt !== null ? cash - debt : null,
   };
 }

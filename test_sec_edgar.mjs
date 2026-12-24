@@ -270,7 +270,18 @@ assert.equal(rMcpPaid.status, 200);
 const mcpFinJson = await rMcpPaid.json();
 assert.equal(mcpFinJson.result.structuredContent.annual_10k.revenue_usd, 100000);
 
-// 9. Bad input rejected with 400
+// 9. Bad input rejected with 400; bare URL returns 402 for x402scan origin discovery
+for (const barePath of ["/v1/sec/filings", "/v1/sec/financials", "/v1/sec/insider-trades"]) {
+  const rBare = await handleRequest(new Request(`https://sec.example${barePath}`), {}, mockFetch);
+  assert.equal(rBare.status, 402);
+  assert.ok(rBare.headers.get("PAYMENT-REQUIRED"));
+}
+const rPaidMissingTicker = await handleRequest(
+  new Request("https://sec.example/v1/sec/filings", { headers: { "PAYMENT-SIGNATURE": fakeSig } }),
+  {},
+  mockFetch
+);
+assert.equal(rPaidMissingTicker.status, 400);
 const rBad = await handleRequest(new Request("https://sec.example/v1/sec/filings?ticker="), {}, mockFetch);
 assert.equal(rBad.status, 400);
 

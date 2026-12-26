@@ -18,8 +18,9 @@ export const PAY_TO = "0x2433dAA9832b62AA506C3691EE40141b549a2f96";
 export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
-export const DEFAULT_SEC_USER_AGENT = "XiaoLinAgentTools/0.1.1 (xiaolin-newlife@agentmail.to)";
-export const VERSION = "0.1.1";
+export const FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz";
+export const DEFAULT_SEC_USER_AGENT = "XiaoLinAgentTools/0.1.2 (xiaolin-newlife@agentmail.to)";
+export const VERSION = "0.1.2";
 const SERVER_DESCRIPTION = "SEC EDGAR 10-K/10-Q/8-K filings, XBRL US-GAAP financials & Form 4 extractor (Remote MCP + x402).";
 
 const FETCH_TIMEOUT_MS = 12_000;
@@ -788,7 +789,43 @@ function mcpPaymentRequiredResponse(id, resourceUrl, meta, params = {}) {
   );
 }
 
-async function verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, fetchFn) {
+async function settleWithSingleFacilitator(facUrl, body, fetchFn) {
+  const headers = { "Content-Type": "application/json" };
+  let vResp;
+  try {
+    vResp = await fetchFn(`${facUrl}/verify`, { method: "POST", headers, body: JSON.stringify(body) });
+  } catch (err) {
+    return { ok: false, stage: "verify_network", retryable: true, detail: String(err) };
+  }
+  if (!vResp.ok) {
+    const txt = await vResp.text();
+    const retryable = vResp.status === 429 || vResp.status >= 500 || txt.includes("free_tier_exhausted");
+    return { ok: false, stage: "verify", retryable, detail: txt };
+  }
+  const vJson = await vResp.json();
+  if (!vJson.isValid && !vJson.valid) {
+    return { ok: false, stage: "verify_rejected", retryable: JSON.stringify(vJson).includes("free_tier_exhausted"), detail: vJson };
+  }
+
+  let sResp;
+  try {
+    sResp = await fetchFn(`${facUrl}/settle`, { method: "POST", headers, body: JSON.stringify(body) });
+  } catch (err) {
+    return { ok: false, stage: "settle_network", retryable: true, detail: String(err) };
+  }
+  if (!sResp.ok) {
+    const txt = await sResp.text();
+    const retryable = sResp.status === 429 || sResp.status >= 500 || txt.includes("free_tier_exhausted");
+    return { ok: false, stage: "settle", retryable, detail: txt };
+  }
+  const sJson = await sResp.json();
+  if (sJson.success === false) {
+    return { ok: false, stage: "settle_rejected", retryable: JSON.stringify(sJson).includes("free_tier_exhausted"), detail: sJson };
+  }
+  return { ok: true, facilitator: facUrl, detail: sJson };
+}
+
+export async function verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, fetchFn, fallbackUrl = FALLBACK_FACILITATOR) {
   let paymentPayload;
   if (typeof paymentInput === "object" && paymentInput !== null && !Array.isArray(paymentInput)) {
     paymentPayload = paymentInput;
@@ -809,18 +846,12 @@ async function verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, 
   const paymentRequirements = buildPaymentRequiredPayload(resourceUrl, meta).accepts[0];
   const serverExtensions = buildBazaarExtension(meta);
   const body = { x402Version: 2, paymentPayload, paymentRequirements, serverExtensions };
-  const headers = { "Content-Type": "application/json" };
 
-  const vResp = await fetchFn(`${facilitatorUrl}/verify`, { method: "POST", headers, body: JSON.stringify(body) });
-  if (!vResp.ok) return { ok: false, stage: "verify", detail: await vResp.text() };
-  const vJson = await vResp.json();
-  if (!vJson.isValid && !vJson.valid) return { ok: false, stage: "verify_rejected", detail: vJson };
-
-  const sResp = await fetchFn(`${facilitatorUrl}/settle`, { method: "POST", headers, body: JSON.stringify(body) });
-  if (!sResp.ok) return { ok: false, stage: "settle", detail: await sResp.text() };
-  const sJson = await sResp.json();
-  if (sJson.success === false) return { ok: false, stage: "settle_rejected", detail: sJson };
-  return { ok: true, detail: sJson };
+  const primary = await settleWithSingleFacilitator(facilitatorUrl, body, fetchFn);
+  if (primary.ok || !primary.retryable || !fallbackUrl || fallbackUrl === facilitatorUrl) {
+    return primary;
+  }
+  return settleWithSingleFacilitator(fallbackUrl, body, fetchFn);
 }
 
 function buildOpenApiSpec(origin) {
@@ -1026,7 +1057,8 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn) {
       return mcpPaymentRequiredResponse(id, resourceUrl, meta, params);
     }
 
-    const settlement = await verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, fetchFn);
+    const fallbackUrl = (env && env.X402_FALLBACK_FACILITATOR) || FALLBACK_FACILITATOR;
+    const settlement = await verifyAndSettle(paymentInput, resourceUrl, meta, facilitatorUrl, fetchFn, fallbackUrl);
     if (!settlement.ok) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: "Invalid or unsettled x402 payment", data: settlement.detail } }, 402);
     }
@@ -1070,6 +1102,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
 
   const url = new URL(request.url);
   const facilitatorUrl = (env && env.X402_FACILITATOR_URL) || DEFAULT_FACILITATOR;
+  const fallbackUrl = (env && env.X402_FALLBACK_FACILITATOR) || FALLBACK_FACILITATOR;
 
   if (url.pathname === "/health") {
     return jsonResponse({
@@ -1223,7 +1256,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       return jsonResponse({ error: `Invalid ticker or CIK: ${check.reason}` }, 400);
     }
 
-    const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, route.meta, facilitatorUrl, fetchFn);
+    const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, route.meta, facilitatorUrl, fetchFn, fallbackUrl);
     if (!settlement.ok) {
       return jsonResponse({ error: "Invalid or unsettled x402 payment", detail: settlement.detail }, 402);
     }
